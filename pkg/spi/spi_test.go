@@ -72,6 +72,69 @@ func TestPluginSPIImpl_Client(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "successfully create client with an https token_uri",
+			p:    &PluginSPIImpl{},
+			args: args{
+				secret: &v1.Secret{
+					Data: map[string][]byte{
+						"serviceaccount.json": []byte(`{"token_uri": "https://service-accounts.example.com/authenticate"}`),
+					},
+				},
+				spec: &api.ProviderSpec{
+					OrgClusterURL: "global.com",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "failed to create client with a plain http token_uri",
+			p:    &PluginSPIImpl{},
+			args: args{
+				secret: &v1.Secret{
+					Data: map[string][]byte{
+						"serviceaccount.json": []byte(`{"token_uri": "http://service-accounts.example.com/authenticate"}`),
+					},
+				},
+				spec: &api.ProviderSpec{
+					OrgClusterURL: "global.com",
+				},
+			},
+			wantErr:      true,
+			errorMessage: "token_uri must use https scheme",
+		},
+		{
+			name: "failed to create client with a link-local token_uri",
+			p:    &PluginSPIImpl{},
+			args: args{
+				secret: &v1.Secret{
+					Data: map[string][]byte{
+						"serviceaccount.json": []byte(`{"token_uri": "https://169.254.169.254/authenticate"}`),
+					},
+				},
+				spec: &api.ProviderSpec{
+					OrgClusterURL: "global.com",
+				},
+			},
+			wantErr:      true,
+			errorMessage: "must not target loopback, link-local",
+		},
+		{
+			name: "failed to create client with a localhost token_uri",
+			p:    &PluginSPIImpl{},
+			args: args{
+				secret: &v1.Secret{
+					Data: map[string][]byte{
+						"serviceaccount.json": []byte(`{"token_uri": "https://localhost/authenticate"}`),
+					},
+				},
+				spec: &api.ProviderSpec{
+					OrgClusterURL: "global.com",
+				},
+			},
+			wantErr:      true,
+			errorMessage: "must not target localhost",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -83,6 +146,36 @@ func TestPluginSPIImpl_Client(t *testing.T) {
 			if (err != nil) != tt.wantErr || (err != nil && !strings.Contains(err.Error(), tt.errorMessage)) {
 				t.Errorf("PluginSPIImpl.Client() error = %v, wantErr %v with message %q", err, tt.wantErr, tt.errorMessage)
 				return
+			}
+		})
+	}
+}
+
+func TestValidateTokenURI(t *testing.T) {
+	tests := []struct {
+		uri     string
+		wantErr bool
+	}{
+		{"https://service-accounts.example.com/authenticate", false},
+		{"https://service-accounts.example.com.:8443/authenticate", false},
+		{"https://10.200.9.2/authenticate", false},
+		{"https://localhost./authenticate", true},
+		{"https://sub.localhost.:8443/authenticate", true},
+		{"https://./authenticate", true},
+		{"https://127.0.0.1/authenticate", true},
+		{"https://[::1]/authenticate", true},
+		{"https://[::ffff:127.0.0.1]/authenticate", true},
+		{"https://[fe80::1]/authenticate", true},
+		{"https://[fe80::1%25eth0]/authenticate", true},
+		{"https://0.0.0.0/authenticate", true},
+		{"https://user@service-accounts.example.com/authenticate", true},
+		{"https://service-accounts.example.com/authenticate#fragment", true},
+		{"service-accounts.example.com/authenticate", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.uri, func(t *testing.T) {
+			if err := validateTokenURI(tt.uri); (err != nil) != tt.wantErr {
+				t.Errorf("validateTokenURI(%q) error = %v, wantErr %v", tt.uri, err, tt.wantErr)
 			}
 		})
 	}

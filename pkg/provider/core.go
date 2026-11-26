@@ -18,9 +18,11 @@ package provider
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
@@ -93,7 +95,11 @@ func (p *Provider) CreateMachine(ctx context.Context, req *driver.CreateMachineR
 	)
 	// if vm uses image from RegistryURL, need to specify cert to authorize
 	if spec.RegistryURL != "" && spec.CAData != "" {
-		expectedCAInitScript = caInitScriptContent(spec)
+		caInitScript, renderErr := renderCAInitScript(spec.RegistryURL, spec.CAData)
+		if renderErr != nil {
+			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("invalid registry configuration in MachineClass %q: %v", req.MachineClass.Name, renderErr))
+		}
+		expectedCAInitScript = []byte(caInitScript)
 		caInitScriptSecret, err = p.createCAInitScriptSecret(ctx, kubeClient, req.Machine, spec, expectedCAInitScript)
 		if err != nil {
 			return nil, wrapError(err)
@@ -327,13 +333,36 @@ func (p *Provider) createSecret(ctx context.Context, c client.Client, machine *v
 	return createOrVerifyScriptSecret(ctx, c, machine, spec.Project, userDataSecretName(machine.Name), expectedUserData, "init script")
 }
 
-func caInitScriptContent(spec *api.ProviderSpec) []byte {
-	script := `#!/bin/bash
-export REGISTRY=%q
-export CADATA=%q
-mkdir -p /etc/containerd/certs.d/${REGISTRY}
-echo ${CADATA} | openssl base64 -A -d > /etc/containerd/certs.d/${REGISTRY}/ca.crt`
-	return []byte(fmt.Sprintf(script, spec.RegistryURL, spec.CAData))
+// caInitScriptTemplate installs the registry CA for containerd before the kubelet starts.
+// The script runs as root on every new node, so both values are inserted as single-quoted
+// shell words and every expansion is quoted: MachineClass content can neither change the
+// control flow of the script nor be split into several words.
+const caInitScriptTemplate = `#!/bin/bash
+export REGISTRY=%s
+export CADATA=%s
+mkdir -p "/etc/containerd/certs.d/${REGISTRY}"
+echo "${CADATA}" | openssl base64 -A -d > "/etc/containerd/certs.d/${REGISTRY}/ca.crt"`
+
+// renderCAInitScript returns the CA init script for the given registry endpoint and
+// base64-encoded CA bundle.
+func renderCAInitScript(registryURL, caData string) (string, error) {
+	registry := strings.TrimSpace(registryURL)
+	for _, element := range strings.Split(registry, "/") {
+		if element == ".." {
+			return "", errors.New(`registryURL must not contain ".." path elements`)
+		}
+	}
+	// Decode and re-encode so that only canonical base64 characters reach the script.
+	decoded, err := base64.StdEncoding.DecodeString(caData)
+	if err != nil {
+		return "", errors.New("caData must be base64 encoded")
+	}
+	return fmt.Sprintf(caInitScriptTemplate, shellQuote(registry), shellQuote(base64.StdEncoding.EncodeToString(decoded))), nil
+}
+
+// shellQuote returns s as a single-quoted POSIX shell word.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func (p *Provider) createCAInitScriptSecret(ctx context.Context, c client.Client, machine *v1alpha1.Machine, spec *api.ProviderSpec, expectedScript []byte) (*corev1.Secret, error) {
@@ -510,11 +539,15 @@ func (p *Provider) ListMachines(ctx context.Context, req *driver.ListMachinesReq
 		return nil, status.Error(codes.InvalidArgument, errMsg)
 	}
 
+	// The labels are the only way to tell which VMs belong to this MachineClass. An empty
+	// selector would match every VM in the project, and orphan collection deletes every
+	// listed VM that has no Machine object.
+	if len(spec.Labels) == 0 {
+		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("MachineClass %q has no providerSpec.labels to identify its VMs", req.MachineClass.Name))
+	}
+
 	vmList := &vmv1.VirtualMachineList{}
 	vmLabels := spec.Labels
-	if vmLabels == nil {
-		vmLabels = map[string]string{}
-	}
 
 	kubeClient, err := p.SPI.Client(req.Secret, spec)
 	if err != nil {
