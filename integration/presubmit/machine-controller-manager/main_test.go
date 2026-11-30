@@ -74,5 +74,13 @@ func TestMCM(t *testing.T) {
 		t.Fatalf("Verification failed: %v", err)
 	}
 
+	if err := verifyOwnershipLabels(verificationCtx, t, env); err != nil {
+		t.Fatalf("Ownership label verification failed: %v", err)
+	}
+
+	if err := verifyCollisionFailsClosed(verificationCtx, t, env, machineClass); err != nil {
+		t.Fatalf("Collision fail-closed verification failed: %v", err)
+	}
+
 	t.Log("Test finished successfully")
 }
