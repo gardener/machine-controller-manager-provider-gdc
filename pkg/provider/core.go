@@ -16,18 +16,17 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
 	"github.com/gardener/machine-controller-manager/pkg/util/provider/driver"
 	"github.com/gardener/machine-controller-manager/pkg/util/provider/machinecodes/codes"
 	"github.com/gardener/machine-controller-manager/pkg/util/provider/machinecodes/status"
-	networkingv1 "github.com/googlecloudplatform/google-distributed-cloud-apis/pkg/apis/public/networking/v1"
 	vmv1 "github.com/googlecloudplatform/google-distributed-cloud-apis/pkg/apis/public/virtualmachine/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,11 +34,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	k8swait "k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/util/retry"
 	klog "k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	api "github.com/gardener/machine-controller-manager-provider-gdc/pkg/provider/apis"
 )
@@ -90,27 +87,37 @@ func (p *Provider) CreateMachine(ctx context.Context, req *driver.CreateMachineR
 		return nil, wrapError(err)
 	}
 
-	var caInitScriptSecret *corev1.Secret
+	var (
+		caInitScriptSecret   *corev1.Secret
+		expectedCAInitScript []byte
+	)
 	// if vm uses image from RegistryURL, need to specify cert to authorize
 	if spec.RegistryURL != "" && spec.CAData != "" {
-		caInitScriptSecret, err = p.createCAInitScriptSecret(ctx, kubeClient, req.Machine, spec)
+		expectedCAInitScript = caInitScriptContent(spec)
+		caInitScriptSecret, err = p.createCAInitScriptSecret(ctx, kubeClient, req.Machine, spec, expectedCAInitScript)
 		if err != nil {
 			return nil, wrapError(err)
 		}
 	}
 
-	script, err := p.createSecret(ctx, kubeClient, req.Machine, spec, req.Secret)
+	var expectedUserData []byte
+	if req.Secret != nil {
+		expectedUserData = bytes.Clone(req.Secret.Data["userData"])
+	}
+	script, err := p.createSecret(ctx, kubeClient, req.Machine, spec, expectedUserData)
 	if err != nil {
 		return nil, wrapError(err)
 	}
 
-	disks := []vmv1.DiskAttachment{}
+	disks := make([]vmv1.DiskAttachment, 0, len(spec.Disks))
+	diskSizes := make([]resource.Quantity, 0, len(spec.Disks))
 	for _, diskSpec := range spec.Disks {
-		disk, err := p.createDisk(ctx, kubeClient, req.Machine, spec, diskSpec)
+		disk, diskSize, err := p.createDisk(ctx, kubeClient, req.Machine, spec, diskSpec)
 		if err != nil {
 			return nil, wrapError(err)
 		}
 		disks = append(disks, *disk)
+		diskSizes = append(diskSizes, diskSize)
 	}
 
 	vm, err := p.createMachine(ctx, kubeClient, req.Machine, spec, disks, script.Name, caInitScriptSecret)
@@ -118,40 +125,31 @@ func (p *Provider) CreateMachine(ctx context.Context, req *driver.CreateMachineR
 		return nil, wrapError(err)
 	}
 
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		_, err := controllerutil.CreateOrUpdate(ctx, kubeClient, script, func() error {
-			return controllerutil.SetOwnerReference(vm, script, kubeClient.Scheme())
-		})
-		return err
-	}); err != nil {
+	if err := attachOwnerRefToScriptSecret(ctx, kubeClient, vm, req.Machine, spec.Project, script.Name, expectedUserData); err != nil {
+		var statusErr *status.Status
+		if errors.As(err, &statusErr) {
+			return nil, statusErr
+		}
 		return nil, status.Error(codes.Internal, fmt.Sprintf("failed to set owner reference on init script: %v", err))
 	}
 
 	if caInitScriptSecret != nil {
-		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			_, err := controllerutil.CreateOrUpdate(ctx, kubeClient, caInitScriptSecret, func() error {
-				return controllerutil.SetOwnerReference(vm, caInitScriptSecret, kubeClient.Scheme())
-			})
-			return err
-		}); err != nil {
+		if err := attachOwnerRefToScriptSecret(ctx, kubeClient, vm, req.Machine, spec.Project, caInitScriptSecret.Name, expectedCAInitScript); err != nil {
+			var statusErr *status.Status
+			if errors.As(err, &statusErr) {
+				return nil, statusErr
+			}
 			return nil, status.Error(codes.Internal, fmt.Sprintf("failed to set owner reference on ca init script: %v", err))
 		}
 	}
 
-	for _, disk := range disks {
-		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			vmd := &vmv1.VirtualMachineDisk{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      disk.VirtualMachineDiskRef.Name,
-					Namespace: spec.Project,
-				},
+	for i, disk := range disks {
+		if err := attachOwnerRefToDisk(ctx, kubeClient, vm, req.Machine, spec.Project, disk.VirtualMachineDiskRef.Name, spec.Disks[i], diskSizes[i]); err != nil {
+			var statusErr *status.Status
+			if errors.As(err, &statusErr) {
+				return nil, statusErr
 			}
-			_, err := controllerutil.CreateOrUpdate(ctx, kubeClient, vmd, func() error {
-				return controllerutil.SetOwnerReference(vm, vmd, kubeClient.Scheme())
-			})
-			return err
-		}); err != nil {
-			return nil, status.Error(codes.Internal, fmt.Sprintf("failed to set owner reference on disk %s", disk.VirtualMachineDiskRef.Name))
+			return nil, status.Error(codes.Internal, fmt.Sprintf("failed to set owner reference on disk %s: %v", disk.VirtualMachineDiskRef.Name, err))
 		}
 	}
 
@@ -174,23 +172,17 @@ func (p *Provider) CreateMachine(ctx context.Context, req *driver.CreateMachineR
 				}
 				return false, err
 			}
+			if vm.UID != "" && currentVM.UID != vm.UID {
+				return false, status.Error(codes.AlreadyExists, fmt.Sprintf("VirtualMachine %q in namespace %q was replaced while waiting to run", vm.Name, vm.Namespace))
+			}
 			lastState = currentVM.Status.State
 			lastReason = currentVM.Status.Reason
 			lastMessage = currentVM.Status.Message
 			if currentVM.Status.State == vmv1.VirtualMachineStateRunning {
 				return true, nil
 			}
-			if currentVM.Status.State == vmv1.VirtualMachineStateUnschedulable {
-				return false, status.Error(codes.ResourceExhausted, fmt.Sprintf("VM %s could not be scheduled because of resource limitations: %s - %s", vm.Name, currentVM.Status.Reason, currentVM.Status.Message))
-			}
-			switch currentVM.Status.State {
-			case vmv1.VirtualMachineStateErrorConfiguration,
-				vmv1.VirtualMachineStateDiskError,
-				vmv1.VirtualMachineStateCrashLoopBackoff:
-				if strings.Contains(currentVM.Status.Message, "pending IP from Subnet") {
-					return false, nil
-				}
-				return false, status.Error(codes.Internal, fmt.Sprintf("VM %s is in error state %q: %s - %s", vm.Name, currentVM.Status.State, currentVM.Status.Reason, currentVM.Status.Message))
+			if stateErr := checkVMErrorState(currentVM); stateErr != nil {
+				return false, stateErr
 			}
 			return false, nil
 		}); err != nil {
@@ -231,29 +223,11 @@ func (p *Provider) createMachine(ctx context.Context, c client.Client, machine *
 	compute := vmv1.Compute{
 		VirtualMachineType: spec.MachineType,
 	}
-	// Add label to shoot vm, allow egress traffic from vm to outside GDC org
-	if spec.Labels == nil {
-		spec.Labels = make(map[string]string)
-	}
-	// EnableEgress is a flag used to enable egress via a Cloud NAT gateway.
-	// This logic controls a *legacy* NAT label on the VM, which is the inverse of the new flag.
-	//
-	// - If EnableEgress is true:
-	//   Remove the legacy label, as Cloud NAT is now responsible for egress.
-	//
-	// - If EnableEgress is false:
-	//   Remove the legacy label to disable all egress (both new and legacy).
-	//
-	// - If EnableEgress is nil (not defined):
-	//   Keep the legacy label to enable NAT on the VM, preserving existing behavior.
-	if spec.EnableEgress == nil {
-		spec.Labels[networkingv1.EnableEgressNATLabelKey] = "true"
-	}
 	vm := &vmv1.VirtualMachine{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      machine.Name,
 			Namespace: spec.Project,
-			Labels:    spec.Labels,
+			Labels:    expectedVMLabels(machine, spec),
 		},
 		Spec: vmv1.VirtualMachineSpec{
 			Disks:          disks,
@@ -264,42 +238,55 @@ func (p *Provider) createMachine(ctx context.Context, c client.Client, machine *
 					Enable: spec.AccessEnabled,
 				},
 			},
-		},
-	}
-
-	vm.Spec.Network = &vmv1.NetworkSpec{
-		Interfaces: []vmv1.NetworkInterfaceSpec{
-			{
-				Network: GDCNetworkName,
-				Subnet:  spec.SubnetName,
+			Network: &vmv1.NetworkSpec{
+				Interfaces: []vmv1.NetworkInterfaceSpec{
+					{
+						Network: GDCNetworkName,
+						Subnet:  spec.SubnetName,
+					},
+				},
 			},
 		},
 	}
 
-	if err := c.Create(ctx, vm); err != nil && !apierrors.IsAlreadyExists(err) {
-		return nil, fmt.Errorf("failed to create VirtualMachine for %q in namespace: %q, %w", machine.Name, spec.Project, err)
+	alreadyExists := false
+	if err := c.Create(ctx, vm); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return nil, fmt.Errorf("failed to create VirtualMachine for %q in namespace: %q, %w", machine.Name, spec.Project, err)
+		}
+		alreadyExists = true
 	}
 	currentVM := &vmv1.VirtualMachine{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: spec.Project, Name: machine.Name}, currentVM); err != nil {
 		return nil, fmt.Errorf("failed to get VirtualMachine for %q in namespace: %q, %w", machine.Name, spec.Project, err)
 	}
+	if alreadyExists {
+		if currentVM.DeletionTimestamp != nil {
+			return nil, status.Error(codes.Aborted, fmt.Sprintf("existing VirtualMachine %q in namespace %q is currently terminating", machine.Name, spec.Project))
+		}
+		if err := verifyExistingVM(machine, spec, currentVM, disks, startupScripts); err != nil {
+			return nil, status.Error(codes.AlreadyExists, fmt.Sprintf("existing VirtualMachine %q in namespace %q cannot be reused: %v", machine.Name, spec.Project, err))
+		}
+	} else if err := verifyCreateOwnership(machine, currentVM.Labels); err != nil {
+		return nil, status.Error(codes.AlreadyExists, fmt.Sprintf("VirtualMachine %q in namespace %q changed ownership after creation: %v", machine.Name, spec.Project, err))
+	}
 	return currentVM, nil
 }
 
-func (p *Provider) createDisk(ctx context.Context, c client.Client, machine *v1alpha1.Machine, spec *api.ProviderSpec, diskSpec *api.Disk) (*vmv1.DiskAttachment, error) {
+func (p *Provider) createDisk(ctx context.Context, c client.Client, machine *v1alpha1.Machine, spec *api.ProviderSpec, diskSpec *api.Disk) (*vmv1.DiskAttachment, resource.Quantity, error) {
 	diskName := bootDiskName(machine.Name)
 	if !diskSpec.Boot {
 		diskName = fmt.Sprintf("%s-disk", machine.Name)
 	}
 	diskSize, err := resource.ParseQuantity(fmt.Sprintf("%dGi", diskSpec.SizeGB))
 	if err != nil {
-		return nil, fmt.Errorf("invalid disk size, %w", err)
+		return nil, resource.Quantity{}, fmt.Errorf("invalid disk size, %w", err)
 	}
 	disk := &vmv1.VirtualMachineDisk{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      diskName,
 			Namespace: spec.Project,
-			Labels:    diskSpec.Labels,
+			Labels:    expectedDiskLabels(machine, diskSpec),
 		},
 		Spec: vmv1.VirtualMachineDiskSpec{
 			Source: &vmv1.DiskSource{
@@ -312,8 +299,20 @@ func (p *Provider) createDisk(ctx context.Context, c client.Client, machine *v1a
 			Type: vmv1.DiskType(diskSpec.Type),
 		},
 	}
-	if err := c.Create(ctx, disk); err != nil && !apierrors.IsAlreadyExists(err) {
-		return nil, fmt.Errorf("failed to create VirtualMachineDisk for %q in namespace: %q, %w", diskName, spec.Project, err)
+	if err := c.Create(ctx, disk); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return nil, resource.Quantity{}, fmt.Errorf("failed to create VirtualMachineDisk for %q in namespace: %q, %w", diskName, spec.Project, err)
+		}
+		existing := &vmv1.VirtualMachineDisk{}
+		if getErr := c.Get(ctx, client.ObjectKey{Namespace: spec.Project, Name: diskName}, existing); getErr != nil {
+			return nil, resource.Quantity{}, fmt.Errorf("failed to get existing VirtualMachineDisk %q in namespace: %q, %w", diskName, spec.Project, getErr)
+		}
+		if existing.DeletionTimestamp != nil {
+			return nil, resource.Quantity{}, status.Error(codes.Aborted, fmt.Sprintf("existing VirtualMachineDisk %q in namespace %q is currently terminating", diskName, spec.Project))
+		}
+		if verifyErr := verifyDisk(machine, existing, diskSpec, diskSize); verifyErr != nil {
+			return nil, resource.Quantity{}, status.Error(codes.AlreadyExists, fmt.Sprintf("existing VirtualMachineDisk %q in namespace %q cannot be reused: %v", diskName, spec.Project, verifyErr))
+		}
 	}
 	return &vmv1.DiskAttachment{
 		Boot:       ptr.To(diskSpec.Boot),
@@ -321,45 +320,24 @@ func (p *Provider) createDisk(ctx context.Context, c client.Client, machine *v1a
 		VirtualMachineDiskRef: corev1.LocalObjectReference{
 			Name: diskName,
 		},
-	}, nil
+	}, diskSize, nil
 }
 
-func (p *Provider) createSecret(ctx context.Context, c client.Client, machine *v1alpha1.Machine, spec *api.ProviderSpec, secret *corev1.Secret) (*corev1.Secret, error) {
-	s := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      userDataSecretName(machine.Name),
-			Namespace: spec.Project,
-		}, Data: map[string][]byte{
-			"script": secret.Data["userData"],
-		},
-	}
-	if err := c.Create(ctx, s); err != nil && !apierrors.IsAlreadyExists(err) {
-		return nil, fmt.Errorf("failed to create init script for %q in namespace: %q, %w", machine.Name, spec.Project, err)
-	}
-	return s, nil
+func (p *Provider) createSecret(ctx context.Context, c client.Client, machine *v1alpha1.Machine, spec *api.ProviderSpec, expectedUserData []byte) (*corev1.Secret, error) {
+	return createOrVerifyScriptSecret(ctx, c, machine, spec.Project, userDataSecretName(machine.Name), expectedUserData, "init script")
 }
 
-func (p *Provider) createCAInitScriptSecret(ctx context.Context, c client.Client, machine *v1alpha1.Machine, spec *api.ProviderSpec) (*corev1.Secret, error) {
+func caInitScriptContent(spec *api.ProviderSpec) []byte {
 	script := `#!/bin/bash
 export REGISTRY=%q
 export CADATA=%q
 mkdir -p /etc/containerd/certs.d/${REGISTRY}
 echo ${CADATA} | openssl base64 -A -d > /etc/containerd/certs.d/${REGISTRY}/ca.crt`
+	return []byte(fmt.Sprintf(script, spec.RegistryURL, spec.CAData))
+}
 
-	s := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      caInitScriptSecretName(machine.Name),
-			Namespace: spec.Project,
-		},
-	}
-	s.Data = map[string][]byte{
-		"script": []byte(fmt.Sprintf(script, spec.RegistryURL, spec.CAData)),
-	}
-	if err := c.Create(ctx, s); err != nil && !apierrors.IsAlreadyExists(err) {
-		return nil, fmt.Errorf("failed to create CA setup secret for %q in namespace: %q, %w", machine.Name, spec.Project, err)
-	}
-
-	return s, nil
+func (p *Provider) createCAInitScriptSecret(ctx context.Context, c client.Client, machine *v1alpha1.Machine, spec *api.ProviderSpec, expectedScript []byte) (*corev1.Secret, error) {
+	return createOrVerifyScriptSecret(ctx, c, machine, spec.Project, caInitScriptSecretName(machine.Name), expectedScript, "CA setup secret")
 }
 
 // DeleteMachine handles a machine deletion request
@@ -394,43 +372,35 @@ func (p *Provider) DeleteMachine(ctx context.Context, req *driver.DeleteMachineR
 		Name:      req.Machine.Name,
 	}, vm)
 	if err != nil {
-		// when gvm is not found, mcm will clean up
-		// all vm resources.
+		// When the VirtualMachine is not found, clean up any name-derived sidecar
+		// resources that are verified to belong to this Machine.
 		if apierrors.IsNotFound(err) {
-			if err := kubeClient.Delete(ctx, &vmv1.VirtualMachineDisk{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      bootDiskName(req.Machine.Name),
-					Namespace: spec.Project,
-				},
-			}); client.IgnoreNotFound(err) != nil {
-				return nil, wrapError(fmt.Errorf("failed to delete boot disk %q in namespace %q, %w", req.Machine.Name, spec.Project, err))
+			if sidecarErr := deleteOwnedSidecars(ctx, kubeClient, req.Machine, nil, spec.Project); sidecarErr != nil {
+				return nil, wrapError(sidecarErr)
 			}
-
-			if err := kubeClient.Delete(ctx, &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      caInitScriptSecretName(req.Machine.Name),
-					Namespace: spec.Project,
-				},
-			}); client.IgnoreNotFound(err) != nil {
-				return nil, wrapError(fmt.Errorf("failed to delete cainit script %q in namespace %q, %w", req.Machine.Name, spec.Project, err))
-			}
-
-			if err := kubeClient.Delete(ctx, &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      userDataSecretName(req.Machine.Name),
-					Namespace: spec.Project,
-				},
-			}); client.IgnoreNotFound(err) != nil {
-				return nil, wrapError(fmt.Errorf("failed to delete userdata script %q in namespace %q, %w", req.Machine.Name, spec.Project, err))
-			}
-
 			return &driver.DeleteMachineResponse{}, nil
 		}
 		return nil, wrapError(err)
 	}
 
-	if err := kubeClient.Delete(ctx, vm); client.IgnoreNotFound(err) != nil {
+	if ownErr := verifyVMDeleteOwnership(req.Machine, spec, vm); ownErr != nil {
+		klog.Warningf("Refusing to delete VirtualMachine %q in namespace %q: %v (leaving it in place)", vm.Name, spec.Project, ownErr)
+		// Still clean up any partial sidecars explicitly carrying this Machine's UID
+		// (for example, created before CreateMachine failed on the colliding VM).
+		if req.Machine.UID != "" {
+			if sidecarErr := deleteOwnedSidecars(ctx, kubeClient, req.Machine, nil, spec.Project); sidecarErr != nil {
+				return nil, wrapError(sidecarErr)
+			}
+		}
+		return nil, status.Error(codes.NotFound, fmt.Sprintf("VirtualMachine %q in namespace %q does not belong to machine %q: %v", vm.Name, spec.Project, req.Machine.Name, ownErr))
+	}
+
+	if err := kubeClient.Delete(ctx, vm, deleteOptionsForObject(vm)...); client.IgnoreNotFound(err) != nil {
 		return nil, wrapError(fmt.Errorf("failed to delete vm %q in namespace %q, %w", req.Machine.Name, spec.Project, err))
+	}
+
+	if sidecarErr := deleteOwnedSidecars(ctx, kubeClient, req.Machine, vm, spec.Project); sidecarErr != nil {
+		return nil, wrapError(sidecarErr)
 	}
 
 	return &driver.DeleteMachineResponse{}, nil
@@ -458,9 +428,54 @@ func (p *Provider) DeleteMachine(ctx context.Context, req *driver.DeleteMachineR
 func (p *Provider) GetMachineStatus(ctx context.Context, req *driver.GetMachineStatusRequest) (*driver.GetMachineStatusResponse, error) {
 	// Log messages to track start and end of request
 	klog.V(2).Infof("Get request has been received for %q", req.Machine.Name)
-	defer klog.V(2).Infof("Machine get request has been processed successfully for %q", req.Machine.Name)
+	defer klog.V(2).Infof("Machine get request has been processed for %q", req.Machine.Name)
 
-	return &driver.GetMachineStatusResponse{}, status.Error(codes.Unimplemented, "")
+	spec := &api.ProviderSpec{}
+	if err := json.Unmarshal(req.MachineClass.ProviderSpec.Raw, spec); err != nil {
+		return nil, status.Error(codes.InvalidArgument, "failed to parse MachineClass")
+	}
+
+	kubeClient, err := p.SPI.Client(req.Secret, spec)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+
+	vm := &vmv1.VirtualMachine{}
+	err = kubeClient.Get(ctx, types.NamespacedName{
+		Namespace: spec.Project,
+		Name:      req.Machine.Name,
+	}, vm)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, status.Error(codes.NotFound, fmt.Sprintf("VirtualMachine %q in namespace %q not found", req.Machine.Name, spec.Project))
+		}
+		return nil, wrapError(err)
+	}
+
+	if ownErr := verifyVMStatusOwnership(req.Machine, spec, vm); ownErr != nil {
+		// During deletion, treat a foreign VM as NotFound so MCM proceeds to
+		// DeleteMachine (which enforces ownership and leaves the foreign VM in place)
+		// instead of retrying GetVMStatus indefinitely.
+		if req.Machine.DeletionTimestamp != nil {
+			klog.Warningf("Ignoring foreign VirtualMachine %q in namespace %q during deletion of machine %q: %v", vm.Name, spec.Project, req.Machine.Name, ownErr)
+			return nil, status.Error(codes.NotFound, fmt.Sprintf("VirtualMachine %q in namespace %q does not belong to machine %q: %v", vm.Name, spec.Project, req.Machine.Name, ownErr))
+		}
+		return nil, status.Error(codes.AlreadyExists, fmt.Sprintf("VirtualMachine %q in namespace %q does not belong to machine %q: %v", vm.Name, spec.Project, req.Machine.Name, ownErr))
+	}
+
+	if req.Machine.DeletionTimestamp == nil {
+		if vm.DeletionTimestamp != nil {
+			return nil, status.Error(codes.Aborted, fmt.Sprintf("VirtualMachine %q in namespace %q is currently terminating", vm.Name, spec.Project))
+		}
+		if stateErr := checkVMErrorState(vm); stateErr != nil {
+			return nil, stateErr
+		}
+	}
+
+	return &driver.GetMachineStatusResponse{
+		ProviderID: vm.Name,
+		NodeName:   req.Machine.Name,
+	}, nil
 }
 
 // ListMachines lists all the machines possibly created by a providerSpec
@@ -556,6 +571,13 @@ func (p *Provider) GenerateMachineClassForMigration(ctx context.Context, req *dr
 
 // wrapError translates k8s errors to machine error codes that can be understood by machine-controller-manager
 func wrapError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var statusErr *status.Status
+	if errors.As(err, &statusErr) {
+		return statusErr
+	}
 	switch {
 	case apierrors.IsInvalid(err):
 		return status.Error(codes.InvalidArgument, err.Error())
