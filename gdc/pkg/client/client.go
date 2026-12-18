@@ -93,8 +93,10 @@ func getRESTConfig(config *OrgClusterConfig, serviceAccount *auth.ServiceAccount
 	// token on HTTP 401 Unauthorized so server-side token invalidation or key
 	// rotation recovers automatically on the next request.
 	cfg.Wrap(transport.ResettableTokenSourceWrapTransport(stsTS))
-	// Outermost wrapper: retries transient failures. A request retried after a
-	// 401 gets a new token from the wrapper above, which dropped the rejected one.
+	// Outermost wrapper: retries transient failures. On 401, the retry carries a
+	// new token only if the rejected token was cached before that attempt started;
+	// client-go's ResetTokenOlderThan does not evict a token minted during the
+	// same request.
 	cfg.Wrap(newRetryWrapTransport())
 
 	return cfg, nil
@@ -135,11 +137,22 @@ func newRetryWrapTransport() func(http.RoundTripper) http.RoundTripper {
 }
 
 // retryTransport resends a request that failed for a transient reason:
-//   - 401, once: the token wrapper below it has dropped the rejected token, so
-//     the retry carries a new one.
+//   - 401, once: the token wrapper below it drops a rejected token that was
+//     cached before the attempt started, so the retry carries a new one on
+//     later requests of the same client. On a client's first request (when the
+//     token was just minted), client-go does not evict it and the retry sends
+//     the same token.
 //   - 429, 502, 503 and 504 without a Retry-After header (client-go handles
 //     responses that have one).
-//   - connection errors, for idempotent verbs only.
+//   - errors before any request bytes are sent, for all verbs: dial errors (DNS
+//     lookup and TCP connect, to the server or its proxy) and TLS handshake
+//     timeouts.
+//   - connection errors (EOF, connection reset, lost HTTP/2 connection) on
+//     PUT, DELETE, HEAD and OPTIONS. client-go retries these on GET only.
+//
+// An error that client-go retries on its own is returned at once, so that the
+// two layers do not multiply attempts: connection errors on GET, and EOF and
+// timeouts on watch requests.
 //
 // Requests whose body cannot be replayed are sent once.
 type retryTransport struct {
@@ -176,7 +189,7 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		var tokErr *tokenError
 		switch {
 		case doErr != nil:
-			if lastAttempt || !isIdempotentMethod(req.Method) || errors.As(doErr, &tokErr) {
+			if lastAttempt || errors.As(doErr, &tokErr) || !isRetryableError(req, doErr) {
 				return nil, doErr
 			}
 			closeIdleConnections(t.base)
@@ -228,6 +241,60 @@ func cloneRequestForAttempt(req *http.Request, attempt int) (*http.Request, erro
 	}
 	cloned.Body = body
 	return cloned, nil
+}
+
+// isRetryableError reports whether the retry transport resends req after err.
+func isRetryableError(req *http.Request, err error) bool {
+	if clientGoRetries(req, err) {
+		return false
+	}
+	if isPreRequestError(err) {
+		return true
+	}
+	return isIdempotentMethod(req.Method) && isConnectionError(err)
+}
+
+// clientGoRetries reports whether client-go resends req itself after err. Its
+// request loop retries up to 10 times: connection errors on GET, and EOF and
+// timeouts on watch requests (Request.request and Request.Watch in
+// k8s.io/client-go/rest).
+func clientGoRetries(req *http.Request, err error) bool {
+	if req.Method != http.MethodGet {
+		return false
+	}
+	if isWatchRequest(req) {
+		return utilnet.IsProbableEOF(err) || utilnet.IsTimeout(err)
+	}
+	return isConnectionError(err)
+}
+
+func isWatchRequest(req *http.Request) bool {
+	return req.Method == http.MethodGet && req.URL.Query().Get("watch") == "true"
+}
+
+// isConnectionError reports whether err is a broken connection: EOF, connection
+// reset or a lost HTTP/2 connection. The request may have reached the server.
+func isConnectionError(err error) bool {
+	return utilnet.IsConnectionReset(err) || utilnet.IsProbableEOF(err) || utilnet.IsHTTP2ConnectionLost(err)
+}
+
+// isPreRequestError reports whether err happened before any HTTP request bytes
+// were sent: while resolving or connecting to the server or its proxy, or while
+// waiting for the TLS handshake.
+func isPreRequestError(err error) bool {
+	if err == nil {
+		return false
+	}
+	// A dial error to a proxy is an OpError "proxyconnect" around the "dial"
+	// one, so every OpError in the chain is checked, not only the first.
+	var opErr *net.OpError
+	for e := err; errors.As(e, &opErr) && opErr != nil; e = opErr.Err {
+		if opErr.Op == "dial" {
+			return true
+		}
+	}
+	// net/http does not export its TLS handshake timeout error.
+	return strings.Contains(err.Error(), "net/http: TLS handshake timeout")
 }
 
 func isIdempotentMethod(method string) bool {

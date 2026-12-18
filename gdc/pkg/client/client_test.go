@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -260,13 +261,29 @@ func TestRetryTransportRetriesUnauthorizedOnceWithNewTokenAndRewoundBody(t *test
 	}
 }
 
+// timeoutError is a net.Error that reports a timeout.
+type timeoutError string
+
+func (e timeoutError) Error() string { return string(e) }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
 func TestRetryTransportRetryPolicy(t *testing.T) {
-	errReset := errors.New("connection reset by peer")
+	errDial := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	errDialDNS := &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "mgmt.example.com"}}
+	errDialTimeout := &net.OpError{Op: "dial", Net: "tcp", Err: timeoutError("i/o timeout")}
+	errDialProxy := &net.OpError{Op: "proxyconnect", Net: "tcp", Err: errDial}
+	errDialWrapped := fmt.Errorf("round trip: %w", errDial)
+	errTLSTimeout := timeoutError("net/http: TLS handshake timeout")
+	errReadReset := &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}
+	errCert := errors.New("tls: failed to verify certificate: x509: certificate signed by unknown authority")
 
 	tests := []struct {
 		name string
-		// method defaults to GET; POST carries a body.
+		// method defaults to GET; POST, PUT, and PATCH carry a body.
 		method string
+		// watch marks the request as a watch (GET with watch=true).
+		watch bool
 		// explicitAuth sets an Authorization header on the request.
 		explicitAuth bool
 		// noReplay removes GetBody, so the body cannot be sent twice.
@@ -281,7 +298,17 @@ func TestRetryTransportRetryPolicy(t *testing.T) {
 		wantErr        error
 		wantIdleClosed bool
 	}{
-		{name: "connection error, then 503, then 200", answers: []any{errReset, 503, 200}, wantAttempts: 3, wantStatus: 200, wantIdleClosed: true},
+		{name: "dial error, then 503, then 200", answers: []any{errDial, 503, 200}, wantAttempts: 3, wantStatus: 200, wantIdleClosed: true},
+		{name: "DNS dial error is retried", answers: []any{errDialDNS, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
+		{name: "dial error on POST is retried", method: http.MethodPost, answers: []any{errDial, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
+		{name: "dial error on PATCH is retried", method: http.MethodPatch, answers: []any{errDial, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
+		{name: "dial error to a proxy is retried", method: http.MethodPost, answers: []any{errDialProxy, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
+		{name: "wrapped dial error is retried", method: http.MethodPost, answers: []any{errDialWrapped, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
+		{name: "dial timeout is retried", answers: []any{errDialTimeout, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
+		{name: "TLS handshake timeout is retried", answers: []any{errTLSTimeout, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
+		{name: "TLS handshake timeout on POST is retried", method: http.MethodPost, answers: []any{errTLSTimeout, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
+		{name: "dial error on POST is not retried when the body cannot be replayed", method: http.MethodPost, noReplay: true, answers: []any{errDial}, wantAttempts: 1, wantErr: errDial},
+		{name: "persistent dial error gives up after 4 attempts", answers: []any{errDial}, wantAttempts: 4, wantErr: errDial, wantIdleClosed: true},
 		{name: "502 and 504 are retried", answers: []any{502, 504, 200}, wantAttempts: 3, wantStatus: 200, wantIdleClosed: true},
 		{name: "gateway error on POST is retried", method: http.MethodPost, answers: []any{503, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
 		{name: "persistent 503 gives up after 4 attempts", answers: []any{503}, wantAttempts: 4, wantStatus: 503, wantIdleClosed: true},
@@ -291,8 +318,18 @@ func TestRetryTransportRetryPolicy(t *testing.T) {
 		{name: "persistent 401 is retried once", answers: []any{401}, wantAttempts: 2, wantStatus: 401, wantIdleClosed: true},
 		{name: "401 with a caller-supplied Authorization header is not retried", explicitAuth: true, answers: []any{401}, wantAttempts: 1, wantStatus: 401},
 		{name: "500 is not retried", answers: []any{500}, wantAttempts: 1, wantStatus: 500},
-		{name: "connection error on POST is not retried", method: http.MethodPost, answers: []any{errReset}, wantAttempts: 1, wantErr: errReset},
-		{name: "persistent connection error gives up after 4 attempts", answers: []any{errReset}, wantAttempts: 4, wantErr: errReset, wantIdleClosed: true},
+		{name: "read reset on GET is left to client-go", answers: []any{errReadReset}, wantAttempts: 1, wantErr: errReadReset},
+		{name: "EOF on GET is left to client-go", answers: []any{io.EOF}, wantAttempts: 1, wantErr: io.EOF},
+		{name: "read reset on PUT is retried", method: http.MethodPut, answers: []any{errReadReset, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
+		{name: "read reset on DELETE is retried", method: http.MethodDelete, answers: []any{errReadReset, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
+		{name: "persistent EOF on DELETE gives up after 4 attempts", method: http.MethodDelete, answers: []any{io.EOF}, wantAttempts: 4, wantErr: io.EOF, wantIdleClosed: true},
+		{name: "read reset on POST is not retried", method: http.MethodPost, answers: []any{errReadReset}, wantAttempts: 1, wantErr: errReadReset},
+		{name: "read reset on PATCH is not retried", method: http.MethodPatch, answers: []any{errReadReset}, wantAttempts: 1, wantErr: errReadReset},
+		{name: "certificate error on DELETE is not retried", method: http.MethodDelete, answers: []any{errCert}, wantAttempts: 1, wantErr: errCert},
+		{name: "dial error on watch is retried", watch: true, answers: []any{errDial, 200}, wantAttempts: 2, wantStatus: 200, wantIdleClosed: true},
+		{name: "dial timeout on watch is left to client-go", watch: true, answers: []any{errDialTimeout}, wantAttempts: 1, wantErr: errDialTimeout},
+		{name: "TLS handshake timeout on watch is left to client-go", watch: true, answers: []any{errTLSTimeout}, wantAttempts: 1, wantErr: errTLSTimeout},
+		{name: "EOF on watch is left to client-go", watch: true, answers: []any{io.EOF}, wantAttempts: 1, wantErr: io.EOF},
 		{name: "503 is not retried when the body cannot be replayed", method: http.MethodPost, noReplay: true, answers: []any{503}, wantAttempts: 1, wantStatus: 503},
 	}
 
@@ -311,9 +348,17 @@ func TestRetryTransportRetryPolicy(t *testing.T) {
 			}}
 			rt := newTestTransport(base, &countingTokenSource{})
 
-			req := newTestRequest(t, http.MethodGet, nil)
-			if tc.method == http.MethodPost {
-				req = newTestRequest(t, http.MethodPost, bytes.NewReader([]byte("{}")))
+			method := tc.method
+			if method == "" {
+				method = http.MethodGet
+			}
+			var body io.Reader
+			if method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch {
+				body = bytes.NewReader([]byte("{}"))
+			}
+			req := newTestRequest(t, method, body)
+			if tc.watch {
+				req.URL.RawQuery = "watch=true"
 			}
 			if tc.noReplay {
 				req.GetBody = nil
@@ -343,21 +388,31 @@ func TestRetryTransportRetryPolicy(t *testing.T) {
 }
 
 func TestRetryTransportDoesNotRetryTokenErrors(t *testing.T) {
-	errSTS := errors.New("sts unavailable")
-	ts := &countingTokenSource{err: errSTS}
-	base := &fakeBase{fn: func(int32, *http.Request) (*http.Response, error) {
-		return response(http.StatusOK, nil), nil
-	}}
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "generic STS error", err: errors.New("sts unavailable")},
+		{name: "STS dial error", err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := &countingTokenSource{err: tc.err}
+			base := &fakeBase{fn: func(int32, *http.Request) (*http.Response, error) {
+				return response(http.StatusOK, nil), nil
+			}}
 
-	_, err := newTestTransport(base, ts).RoundTrip(newTestRequest(t, http.MethodGet, nil))
-	if !errors.Is(err, errSTS) {
-		t.Fatalf("error = %v, want %v", err, errSTS)
-	}
-	if got := ts.calls.Load(); got != 1 {
-		t.Errorf("token fetches = %d, want 1 (the STS token source retries on its own)", got)
-	}
-	if got := base.attempts.Load(); got != 0 {
-		t.Errorf("requests sent = %d, want 0", got)
+			_, err := newTestTransport(base, ts).RoundTrip(newTestRequest(t, http.MethodGet, nil))
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("error = %v, want %v", err, tc.err)
+			}
+			if got := ts.calls.Load(); got != 1 {
+				t.Errorf("token fetches = %d, want 1 (the STS token source retries on its own)", got)
+			}
+			if got := base.attempts.Load(); got != 0 {
+				t.Errorf("requests sent = %d, want 0", got)
+			}
+		})
 	}
 }
 
