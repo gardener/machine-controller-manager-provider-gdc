@@ -47,7 +47,7 @@ func main() {
 	}
 	provider := cp.NewProvider(spiClient)
 
-	if err := app.Run(s, provider); err != nil {
+	if err := app.Run(s, provider); err != nil { //nolint:staticcheck // SA4023: app.Run only returns a non-nil error
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
