@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/gardener/gardener v1.156.0
-	github.com/gardener/machine-controller-manager v0.63.1
+	github.com/gardener/machine-controller-manager v0.64.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/go-cmp v0.7.0
 	github.com/googlecloudplatform/google-distributed-cloud-apis v0.0.0-20260824201624-0c18fa0ddc04
